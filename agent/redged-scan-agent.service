@@ -1,0 +1,16 @@
+[Unit]
+Description=RedGED Scan Agent (127.0.0.1)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=@INSTALL_DIR@
+ExecStart=@INSTALL_DIR@/.venv/bin/python @INSTALL_DIR@/redged_scan_agent.py
+Restart=on-failure
+RestartSec=5
+# Endurecimento basico (o agente so precisa de rede loopback e acesso aos scanners)
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

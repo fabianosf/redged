@@ -1,0 +1,36 @@
+# Segredos
+.env
+.env.*
+!.env.example
+
+# Ambientes virtuais
+venv/
+venv-*/
+venv[0-9]*/
+.venv/
+
+# Python
+__pycache__/
+*.pyc
+*.py_bkp
+
+# Node
+node_modules/
+
+# Frontend: builds e backups
+frontend/dist/
+frontend/dist.*/
+frontend/dist_bkp/
+
+# Agente: builds e binários
+agent/build/
+agent/dist/
+agent/installer/*.exe
+*.exe
+
+# Dados e relatórios gerados
+backend/reports/
+backend/media/
+*.log
+*.sqlite3
+*.bak

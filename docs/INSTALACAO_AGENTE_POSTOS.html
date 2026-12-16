@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Instalação do agente RedGED por posto</title>
+  <style>
+    :root {
+      --text: #1a1a1a;
+      --muted: #444;
+      --border: #ccc;
+      --accent: #0f4c81;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", system-ui, sans-serif;
+      font-size: 11pt;
+      line-height: 1.45;
+      color: var(--text);
+      background: #f5f5f5;
+    }
+    .screen-only {
+      background: #e8f4fc;
+      border: 1px solid #9ecae8;
+      padding: 0.75rem 1rem;
+      margin-bottom: 1.5rem;
+      border-radius: 6px;
+      font-size: 10pt;
+    }
+    .wrap {
+      max-width: 800px;
+      margin: 0 auto;
+      padding: 1.5rem 1.25rem 3rem;
+      background: #fff;
+    }
+    h1 {
+      font-size: 1.5rem;
+      color: var(--accent);
+      margin: 0 0 0.25rem;
+      border-bottom: 2px solid var(--accent);
+      padding-bottom: 0.5rem;
+    }
+    .subtitle {
+      color: var(--muted);
+      font-size: 10pt;
+      margin: 0 0 1.5rem;
+    }
+    h2 {
+      font-size: 1.15rem;
+      margin: 1.75rem 0 0.75rem;
+      color: var(--accent);
+    }
+    h3 {
+      font-size: 1rem;
+      margin: 1.25rem 0 0.5rem;
+    }
+    p, li { margin: 0.35rem 0; }
+    ol, ul { padding-left: 1.35rem; }
+    ol.steps > li { margin-bottom: 0.5rem; }
+    code, .path {
+      font-family: Consolas, "Courier New", monospace;
+      font-size: 9.5pt;
+      background: #f0f0f0;
+      padding: 0.1em 0.35em;
+      border-radius: 3px;
+    }
+    pre {
+      background: #f8f8f8;
+      border: 1px solid var(--border);
+      padding: 0.65rem 0.85rem;
+      overflow-x: auto;
+      font-size: 9pt;
+      border-radius: 4px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 10pt;
+      margin: 0.75rem 0;
+    }
+    th, td {
+      border: 1px solid var(--border);
+      padding: 0.45rem 0.6rem;
+      text-align: left;
+      vertical-align: top;
+    }
+    th { background: #eef3f8; }
+    .section-block {
+      margin-top: 1rem;
+    }
+    .page-section { }
+    footer {
+      margin-top: 2rem;
+      padding-top: 0.75rem;
+      border-top: 1px solid var(--border);
+      font-size: 9pt;
+      color: var(--muted);
+    }
+    @media print {
+      body { background: #fff; }
+      .screen-only { display: none !important; }
+      .wrap {
+        max-width: none;
+        padding: 0;
+        margin: 0;
+      }
+      @page {
+        size: A4;
+        margin: 18mm 16mm;
+      }
+      h1 { font-size: 16pt; }
+      h2 { font-size: 13pt; page-break-after: avoid; }
+      pre, table { page-break-inside: avoid; }
+      .page-section-windows {
+        page-break-after: always;
+      }
+      a { color: inherit; text-decoration: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <p class="screen-only">
+      <strong>Salvar como PDF:</strong> pressione <kbd>Ctrl+P</kbd> (ou Arquivo → Imprimir),
+      escolha <strong>Salvar como PDF</strong>, papel A4. Ative <em>Gráficos de fundo</em> se quiser bordas e cabeçalhos.
+    </p>
+
+    <h1>Instalação do agente RedGED por posto</h1>
+    <p class="subtitle">
+      Guia para operadores e TI — scanner e impressão local via agente em <code>127.0.0.1:8765</code>.
+      O RedGED roda no navegador; o agente roda no PC do posto.
+    </p>
+
+    <section class="section-block">
+      <h2>Pré-requisitos no servidor (uma vez)</h2>
+      <ol class="steps">
+        <li>No arquivo <span class="path">backend/.env</span> do servidor:
+          <pre>REDGED_AGENT_ENABLED=1
+REDGED_AGENT_URL=http://127.0.0.1:8765</pre>
+        </li>
+        <li>Ajuste <code>DJANGO_ALLOWED_HOSTS</code> e <code>DJANGO_CSRF_TRUSTED_ORIGINS</code> com a URL que os operadores usam (IP ou hostname <strong>com porta</strong>, ex.: <code>:8080</code>).</li>
+        <li>Reinicie o stack: <code>docker compose up -d --force-recreate</code> ou <code>./scripts/server-deploy.sh SEU_IP</code>.</li>
+        <li>Valide: login no RedGED → menu <strong>Configuracoes</strong> → aba <strong>Este posto</strong> (instaladores Windows e Linux).</li>
+      </ol>
+      <p><strong>Importante:</strong> baixe o instalador <strong>logado</strong> na mesma URL que o posto usará (ex.: <code>http://servidor:8080</code>). Isso grava <code>AGENT_ALLOWED_ORIGINS</code> corretamente.</p>
+    </section>
+
+    <section class="section-block page-section page-section-windows">
+      <h2>Windows — passo a passo</h2>
+
+      <h3>Pré-requisitos no PC</h3>
+      <ul>
+        <li>Nenhum: o <strong>RedGED-Agent-Setup.exe</strong> já inclui o agente e o NAPS2. Não precisa de Python, de administrador nem de internet.</li>
+        <li>Impressora (e scanner, se for digitalizar) com driver do fabricante funcionando no Windows (TWAIN/WIA).</li>
+        <li>Recomendado: SumatraPDF para impressão silenciosa pelo agente.</li>
+      </ul>
+
+      <h3>Instalação</h3>
+      <ol class="steps">
+        <li>Abra o RedGED no <strong>Chrome ou Edge neste PC</strong> e faça login.</li>
+        <li>Em <strong>Configuracoes → Este posto</strong>, clique <strong>Instalador Windows</strong>.<br />
+          Alternativa (mesma sessão logada):<br />
+          <code>http://SEU_SERVIDOR:8080/api/estacao/agente/instalador/?platform=windows</code>
+        </li>
+        <li>Salve e <strong>extraia</strong> o arquivo <code>redged-agent-windows.zip</code> (mantenha <code>origins.txt</code> junto do instalador).</li>
+        <li>Execute <strong>RedGED-Agent-Setup.exe</strong> (duplo clique). Se o SmartScreen avisar: <em>Mais informações → Executar assim mesmo</em>.</li>
+        <li>Ao concluir, o agente já está rodando em <code>http://127.0.0.1:8765</code> e inicia com o Windows (instalado em <code>%LOCALAPPDATA%\RedGEDAgent</code>).</li>
+        <li>Na primeira vez, aceite <strong>Acesso à rede local</strong> quando o navegador solicitar (Private Network Access).</li>
+        <li>Pressione <strong>F5</strong> no RedGED → pareamento automático → se aparecer scanner/impressora, confirme <strong>Sim, usar como padrão</strong>.</li>
+      </ol>
+
+      <h3>Configuração</h3>
+      <p>Arquivo: <span class="path">%USERPROFILE%\.redged-agent\agent.env</span> — variável <code>AGENT_ALLOWED_ORIGINS</code> (várias URLs separadas por vírgula, sem barra final).</p>
+      <p>Após editar manualmente: encerre <code>redged-agent.exe</code> no Gerenciador de Tarefas e abra <strong>RedGED Agent</strong> no menu Iniciar. Log de suporte: <span class="path">%USERPROFILE%\.redged-agent\agent.log</span>.</p>
+    </section>
+
+    <section class="section-block page-section">
+      <h2>Linux — passo a passo</h2>
+
+      <h3>Pré-requisitos no PC</h3>
+      <p>O instalador é <strong>um único script</strong>, sem sudo, sem Python e sem internet (Ubuntu 20.04+ / Debian 11+). Só se faltar, o administrador instala uma vez (impressão via agente e scanner USB):</p>
+      <pre>sudo apt install -y cups-client sane-utils sane-airscan
+sudo usermod -aG scanner "$USER"
+# faça logout e login novamente (scanner de rede eSCL não precisa disso)</pre>
+
+      <h3>Instalação</h3>
+      <ol class="steps">
+        <li>Abra o RedGED no <strong>Firefox ou Chromium neste Linux</strong> e faça login.</li>
+        <li>Em <strong>Configuracoes → Este posto</strong>, clique <strong>Instalador Linux</strong>.<br />
+          Alternativa (mesma sessão logada):<br />
+          <code>http://SEU_SERVIDOR:8080/api/estacao/agente/instalador/?platform=linux</code>
+        </li>
+        <li>Salve o arquivo <code>Instalar-RedGED-Agente.sh</code> (a origem do RedGED já vem gravada).</li>
+        <li>No terminal, na pasta do arquivo (sem sudo):
+          <pre>bash Instalar-RedGED-Agente.sh</pre>
+        </li>
+        <li>Ao final o script mostra a porta <code>127.0.0.1:8765</code> e avisos do que falta no sistema. Verifique:
+          <pre>systemctl --user status redged-scan-agent.service
+tail ~/.redged-agent/agent.log</pre>
+        </li>
+        <li>Recarregue o RedGED no navegador → pareamento → confirme dispositivos detectados.</li>
+      </ol>
+
+      <h3>Configuração e teste</h3>
+      <p>Arquivo: <span class="path">~/.redged-agent/agent.env</span> (<code>AGENT_ALLOWED_ORIGINS</code>, <code>AGENT_PORT=8765</code>).</p>
+      <pre>curl -s -H "Origin: http://SEU_SERVIDOR:8080" http://127.0.0.1:8765/health</pre>
+      <p>Impressoras CUPS: <code>lpstat -p</code></p>
+    </section>
+
+    <section class="section-block">
+      <h2>Problemas comuns</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Sintoma</th>
+            <th>O que fazer</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Banner / instalador não aparece</td>
+            <td>Confirmar <code>REDGED_AGENT_ENABLED=1</code> no servidor e reiniciar o stack.</td>
+          </tr>
+          <tr>
+            <td>Origem não permitida / agente offline no navegador</td>
+            <td>Reinstalar baixando o instalador <strong>logado</strong> na URL correta, ou editar <code>AGENT_ALLOWED_ORIGINS</code> e reiniciar agente (Windows: tarefa; Linux: <code>systemctl --user restart redged-scan-agent.service</code>).</td>
+          </tr>
+          <tr>
+            <td>Console do navegador: 403 / CORS em <code>127.0.0.1:8765/health</code></td>
+            <td>Conferir <code>AGENT_ALLOWED_ORIGINS</code> em <code>%USERPROFILE%\.redged-agent\agent.env</code>: deve ser a URL exata do navegador, com porta (ex.: <code>http://192.168.0.100:8080</code>). Corrigir, reiniciar o agente e Ctrl+F5.</td>
+          </tr>
+          <tr>
+            <td>Linux: scanner não listado</td>
+            <td>Usuário no grupo <code>scanner</code>, pacotes SANE instalados, teste <code>scanimage -L</code>.</td>
+          </tr>
+          <tr>
+            <td>Windows: erro ao instalar</td>
+            <td>Extrair o zip antes de executar o <code>.exe</code>; se o SmartScreen/antivírus bloquear, ver “Assinatura digital e antivírus” em IMPLANTACAO_AGENTE_POSTOS.md. Log: <code>%USERPROFILE%\.redged-agent\agent.log</code>.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <footer>
+      RedGED — Instalação do agente por posto · Documento para impressão/PDF · Outubro/2026 ·
+      Fonte markdown: IMPLANTACAO_AGENTE_POSTOS.md, CONFIGURAR_IMPRESSORA_ESTACAO.md
+    </footer>
+  </div>
+</body>
+</html>

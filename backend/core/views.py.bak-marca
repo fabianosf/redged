@@ -1,0 +1,2292 @@
+import json
+import csv
+import mimetypes
+import os
+import re
+import tempfile
+from datetime import date
+from pathlib import Path
+
+from django.contrib.auth import authenticate, login, logout
+from django.contrib.auth import get_user_model
+from django.contrib.auth.models import Group
+from django.core.files.base import ContentFile
+from django.db import transaction
+from django.db.models import Case, Count, IntegerField, Q, Value, When
+from django.db.models.deletion import ProtectedError
+from django.http import FileResponse, HttpResponse, JsonResponse, StreamingHttpResponse
+from django.middleware.csrf import get_token
+from django.shortcuts import get_object_or_404
+from django.utils import timezone
+from django.utils.dateparse import parse_date
+from django.views.decorators.csrf import ensure_csrf_cookie
+from django.views.decorators.http import require_POST
+from rest_framework import status, viewsets
+from rest_framework.decorators import action, api_view, permission_classes
+from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.pagination import PageNumberPagination
+from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.response import Response
+
+from .digitalization import (
+    extract_document_data,
+    list_scanners,
+    scan_batch_split_pdf,
+    scan_pdf,
+    scanner_capabilities,
+)
+from .scanner_backends.composite import canonical_device_id
+from .barcode_pyzbar import get_barcode_status
+from .ocr_tesseract import get_ocr_status
+from .integration_service import (
+    append_escl_network_hosts,
+    get_default_scanner_device,
+    is_oracle_configured,
+)
+from .integrations.wasabi_storage import wasabi_status_for_api
+from .guide_files import (
+    MAX_MERGE_GUIDES,
+    GuideFileError,
+    load_guide_file,
+    load_guia_legado_file,
+    merge_guide_files,
+)
+from .station_views import scanner_agent_info
+from .guide_registration import (
+    apply_reading_correction,
+    link_document_to_guia,
+    preview_registration,
+    register_document_guide,
+    iter_send_lot_to_database,
+    send_lot_to_database,
+)
+from .integrations.oracle_globus import (
+    OracleUnavailable,
+    fetch_guia_by_codigo,
+    map_guia_row,
+    ping_oracle,
+)
+from .departments import (
+    MSG_GUIA,
+    deny_message,
+    departments_payload,
+    ensure_can,
+    ensure_can_guia,
+    ensure_can_lote,
+    is_app_admin,
+    is_guia_tipo,
+    log_access,
+    operacional_department,
+    scope_by_department,
+    user_can,
+    user_can_guia,
+    user_can_use_app,
+    writable_department_choices,
+)
+from .activity import (
+    filter_created_at_range,
+    format_activity_line,
+    label_for_instance,
+    log_activity,
+    log_session_event,
+)
+from .module_permissions import ensure_module, permissions_payload, user_can_module
+from .models import (
+    AccessLog,
+    ActivityLog,
+    AppErrorLog,
+    Caixa,
+    Department,
+    DepartmentMembership,
+    Guia,
+    GuiaLegado,
+    Lote,
+    LoteDeGuia,
+    ScanDocument,
+    Status,
+)
+from .permissions import GEDAdminPermission, GEDGroupPermission
+from .serializers import (
+    AccessLogSerializer,
+    ActivityLogSerializer,
+    AppErrorLogSerializer,
+    CaixaSerializer,
+    DepartmentMembershipSerializer,
+    DepartmentSerializer,
+    GroupSerializer,
+    GuiaLegadoSerializer,
+    GuiaSerializer,
+    LoteDeGuiaSerializer,
+    LoteSerializer,
+    ManagedUserSerializer,
+    ScanDocumentSerializer,
+    StatusSerializer,
+    UserSerializer,
+)
+
+
+MAX_UPLOAD_SIZE = 50 * 1024 * 1024
+ALLOWED_UPLOADS = {".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff"}
+
+
+def _safe_upload_name(uploaded_file):
+    name = Path(uploaded_file.name.replace("\\", "/")).name
+    name = re.sub(r"[\x00-\x1f\x7f]", "", name).strip()
+    if not name or len(name) > 255:
+        raise ValidationError({"arquivo": "Nome de arquivo invalido."})
+    return name
+
+
+def _validate_upload(uploaded_file):
+    if not uploaded_file:
+        raise ValidationError({"arquivo": "Selecione um arquivo para enviar."})
+    if uploaded_file.size > MAX_UPLOAD_SIZE:
+        raise ValidationError({"arquivo": "O limite por arquivo e de 50 MB."})
+    name = _safe_upload_name(uploaded_file)
+    extension = Path(name).suffix.lower()
+    if extension not in ALLOWED_UPLOADS:
+        raise ValidationError(
+            {"arquivo": "Envie um PDF ou imagem PNG, JPG ou TIFF."}
+        )
+    signature = uploaded_file.read(16)
+    uploaded_file.seek(0)
+    valid_signature = (
+        (extension == ".pdf" and signature.startswith(b"%PDF-"))
+        or (extension == ".png" and signature.startswith(b"\x89PNG\r\n\x1a\n"))
+        or (extension in {".jpg", ".jpeg"} and signature.startswith(b"\xff\xd8\xff"))
+        or (
+            extension in {".tif", ".tiff"}
+            and signature[:4] in {b"II*\x00", b"MM\x00*"}
+        )
+    )
+    if not valid_signature:
+        raise ValidationError(
+            {"arquivo": "O conteudo do arquivo nao corresponde a extensao."}
+        )
+    return name
+
+
+def _create_scan_document(lote, uploaded_file, user, filename=None):
+    name = _validate_upload(uploaded_file)
+    document = ScanDocument(lote=lote, nome_original=filename or name, created_by=user)
+    document.arquivo.save(name, uploaded_file, save=False)
+    document.save()
+    return document
+
+
+def _auto_register_on_read() -> bool:
+    value = os.environ.get("REDGED_AUTO_REGISTER_ON_READ", "true").strip().lower()
+    return value not in ("0", "false", "no", "off")
+
+
+def _registration_payload(registration):
+    if not registration:
+        return None
+    return {
+        key: registration[key]
+        for key in (
+            "ok",
+            "status",
+            "missing_fields",
+            "oracle_found",
+            "oracle_status",
+            "guia_id",
+        )
+    }
+
+
+def _registration_failure_message(error) -> str:
+    """Texto curto para o operador. O detalhe tecnico do Django nao vai para a faixa verde."""
+    text = str(error or "").strip()
+    if "returned more than one" in text or error.__class__.__name__ == "MultipleObjectsReturned":
+        return (
+            "Nao foi possivel registrar porque a situacao da guia esta duplicada no cadastro. "
+            "Avise o administrador."
+        )
+    if text and len(text) < 180 and "Traceback" not in text and "<" not in text:
+        return "Nao foi possivel registrar a guia: %s" % text
+    return "Nao foi possivel registrar a guia. Use Registrar guia ou Corrigir manualmente."
+
+
+def _process_document_reading(document, user, *, auto_register=None):
+    if auto_register is None:
+        auto_register = _auto_register_on_read()
+    if not document.arquivo:
+        message = "Documento sem arquivo anexado; remova-o ou envie o PDF novamente."
+        document.mark_processing_result(error=message)
+        return {"ok": False, "error": message, "registration": None}
+    try:
+        text, guide_code, warning = extract_document_data(document.arquivo.path)
+    except (RuntimeError, ValueError, OSError) as error:
+        message = str(error) or "Falha ao ler o documento."
+        document.mark_processing_result(error=message)
+        return {"ok": False, "error": message, "registration": None}
+    document.mark_processing_result(
+        text=text, guide_code=guide_code, warning=warning
+    )
+    registration = None
+    code = (document.codigo_detectado or "").strip()
+    if auto_register and code and not document.guia_vinculada_id:
+        try:
+            registration = register_document_guide(
+                document, code, user, mode="auto"
+            )
+        except Exception as error:  # noqa: BLE001 - nunca derrubar o lote por uma guia
+            return {
+                "ok": False,
+                "error": _registration_failure_message(error),
+                "registration": None,
+            }
+        document.refresh_from_db()
+    return {"ok": True, "error": "", "registration": registration}
+
+
+def _default_scan_source() -> str:
+    value = os.environ.get("REDGED_SCAN_DEFAULT_SOURCE", "feeder").strip().lower()
+    return value if value in ("feeder", "glass", "duplex") else "feeder"
+
+
+def _default_scan_dpi() -> int:
+    try:
+        dpi = int(os.environ.get("REDGED_SCAN_DEFAULT_DPI", "200"))
+    except (TypeError, ValueError):
+        return 200
+    return max(75, min(dpi, 1200))
+
+
+def _resolve_scanner_device(request):
+    device = str(request.data.get("device", "") or "").strip()
+    if not device:
+        device = get_default_scanner_device()
+    try:
+        scanners = list_scanners().devices
+    except RuntimeError as error:
+        raise RuntimeError(str(error)) from error
+    if not device:
+        raise ValidationError(
+            {"device": "Informe um scanner ou configure um dispositivo padrao."}
+        )
+    canonical = canonical_device_id(device, [scanner["device"] for scanner in scanners])
+    if canonical is None:
+        raise ValidationError(
+            {
+                "device": "Scanner nao encontrado. Use Buscar scanners e selecione um dispositivo valido."
+            }
+        )
+    return canonical
+
+
+def _get_lote_for(request, lote_id, acao):
+    """Busca o lote respeitando o escopo de departamentos e o papel do usuario."""
+    lote = get_object_or_404(Lote.objects.select_related("department"), pk=lote_id)
+    ensure_can_lote(request.user, acao, lote)
+    return lote
+
+
+def _require_editor(request):
+    # Porta geral: precisa de papel de escrita em algum departamento (ou ser
+    # admin). A checagem por departamento fica em ``ensure_can*``.
+    if not user_can_use_app(request.user, write=True):
+        raise PermissionDenied("Apenas digitalizadores podem alterar documentos.")
+
+
+_MAGIC_CONTENT_TYPES = (
+    (b"%PDF", "application/pdf"),
+    (b"\x89PNG", "image/png"),
+    (b"\xff\xd8\xff", "image/jpeg"),
+    (b"II*\x00", "image/tiff"),
+    (b"MM\x00*", "image/tiff"),
+)
+
+
+def _document_content_type(document) -> str:
+    """Content-Type pela extensao do arquivo salvo; fallback pelo nome e pelo conteudo."""
+    for name in (document.arquivo.name, document.nome_original):
+        guessed, _ = mimetypes.guess_type(name or "")
+        if guessed:
+            return guessed
+    try:
+        with document.arquivo.open("rb") as handle:
+            header = handle.read(8)
+    except (OSError, ValueError):
+        return "application/octet-stream"
+    for magic, content_type in _MAGIC_CONTENT_TYPES:
+        if header.startswith(magic):
+            return content_type
+    return "application/octet-stream"
+
+
+def _safe_filename(value) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]", "", str(value or ""))[:60] or "arquivo"
+
+
+def _inline_file_response(data: bytes, content_type: str, filename: str) -> HttpResponse:
+    response = HttpResponse(data, content_type=content_type)
+    response["Content-Disposition"] = 'inline; filename="%s"' % filename
+    response["Cache-Control"] = "private, max-age=300"
+    # Exibido no iframe do visualizador (mesma origem).
+    response["X-Frame-Options"] = "SAMEORIGIN"
+    return response
+
+
+def _inline_filename(document, content_type: str) -> str:
+    name = document.nome_original or Path(document.arquivo.name).name
+    if mimetypes.guess_type(name)[0]:
+        return name
+    extension = mimetypes.guess_extension(content_type) or ""
+    return "%s%s" % (name, extension)
+
+
+def _guide_status_blocks_deletion(guide):
+    if not guide or not guide.status_id:
+        return False
+    name = (guide.status.name or "").strip().lower()
+    if not name:
+        return False
+    blocked_fragments = ("conferida", "conclu", "fechad", "enviad")
+    return any(fragment in name for fragment in blocked_fragments)
+
+
+def _delete_scan_document_instance(document):
+    if document.arquivo:
+        document.arquivo.delete(save=False)
+    document.delete()
+
+
+@ensure_csrf_cookie
+def csrf_cookie(request):
+    return JsonResponse({"csrfToken": get_token(request)})
+
+
+@require_POST
+def session_login(request):
+    try:
+        credentials = json.loads(request.body or "{}")
+    except (TypeError, ValueError):
+        return JsonResponse({"detail": "Corpo JSON invalido."}, status=400)
+    if not isinstance(credentials, dict):
+        return JsonResponse({"detail": "Informe usuario e senha."}, status=400)
+
+    from .auth_backends import (
+        get_web2py_hmac_key,
+        legacy_auth_enabled,
+        mariadb_configured,
+    )
+
+    login_id = (
+        credentials.get("username")
+        or credentials.get("email")
+        or ""
+    ).strip()
+    if (
+        legacy_auth_enabled()
+        and mariadb_configured()
+        and not get_web2py_hmac_key()
+    ):
+        return JsonResponse(
+            {
+                "detail": (
+                    "Login legado indisponivel: configure WEB2PY_AUTH_KEY "
+                    "(auth.key do servidor GED web2py)."
+                )
+            },
+            status=503,
+        )
+    password = credentials.get("password") or ""
+    user = authenticate(request, username=login_id, password=password)
+    if user is None and login_id:
+        User = get_user_model()
+        by_email = User.objects.filter(email__iexact=login_id).first()
+        if by_email and by_email.username != login_id:
+            user = authenticate(
+                request, username=by_email.username, password=password
+            )
+    if user is None:
+        from core.app_logging import log_app_error
+
+        ldap_issue = getattr(request, "redged_ldap_error", "") or ""
+        reason = "ldap_unavailable" if ldap_issue else "invalid_credentials"
+        fail_detail = (
+            "ldap indisponivel"
+            if reason == "ldap_unavailable"
+            else "senha invalida"
+        )
+        if ldap_issue and reason == "ldap_unavailable":
+            fail_detail = "ldap indisponivel"
+        log_session_event(
+            request,
+            ActivityLog.Action.LOGIN_FAIL,
+            login_id,
+            detail=fail_detail,
+        )
+        log_app_error(
+            source="login",
+            message="Falha de login (%s)" % reason,
+            level="warning",
+            username=login_id[:150],
+            path=request.path,
+            status_code=400,
+            detail=ldap_issue or "Credenciais rejeitadas por todos os backends.",
+        )
+        return JsonResponse({"detail": "Usuario ou senha invalidos."}, status=400)
+
+    login(request, user)
+    log_session_event(
+        request,
+        ActivityLog.Action.LOGIN,
+        user.username,
+        actor=user,
+        detail="login ok",
+    )
+    return JsonResponse(UserSerializer(user).data)
+
+
+@require_POST
+def session_logout(request):
+    username = ""
+    actor = None
+    if getattr(request, "user", None) is not None and request.user.is_authenticated:
+        username = request.user.username
+        actor = request.user
+    log_session_event(
+        request,
+        ActivityLog.Action.LOGOUT,
+        username,
+        actor=actor,
+        detail="logout",
+    )
+    logout(request)
+    return JsonResponse({"detail": "Sessao encerrada."})
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def current_user(request):
+    if not request.user.is_authenticated:
+        return Response({"authenticated": False})
+    return Response(UserSerializer(request.user).data)
+
+
+class OwnedModelViewSet(viewsets.ModelViewSet):
+    permission_classes = [GEDGroupPermission]
+    search_fields = ()
+    activity_entity = ""
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        term = self.request.query_params.get("q", "").strip()
+        if term and self.search_fields:
+            search_query = Q()
+            for field in self.search_fields:
+                search_query |= Q(**{"%s__icontains" % field: term})
+            queryset = queryset.filter(search_query)
+        return queryset
+
+    def _log_activity(self, action, instance, detail=""):
+        entity = getattr(self, "activity_entity", "") or ""
+        if not entity or instance is None:
+            return
+        log_activity(
+            self.request.user,
+            action,
+            entity,
+            entity_id=getattr(instance, "pk", ""),
+            entity_label=label_for_instance(instance),
+            detail=detail,
+        )
+
+    def perform_create(self, serializer):
+        if hasattr(serializer.Meta.model, "created_by"):
+            instance = serializer.save(created_by=self.request.user)
+        else:
+            instance = serializer.save()
+        self._log_activity(ActivityLog.Action.CREATE, instance)
+
+    def perform_update(self, serializer):
+        instance = serializer.save()
+        self._log_activity(ActivityLog.Action.UPDATE, instance)
+
+    def perform_destroy(self, instance):
+        self._log_activity(ActivityLog.Action.DELETE, instance)
+        instance.delete()
+
+
+class CaixaPagination(PageNumberPagination):
+    page_size = 50
+    page_size_query_param = "page_size"
+    max_page_size = 200
+
+
+class CaixaViewSet(OwnedModelViewSet):
+    queryset = Caixa.objects.all()
+    serializer_class = CaixaSerializer
+    pagination_class = CaixaPagination
+    search_fields = ("caixa", "localidade", "prateleira")
+    activity_entity = "caixa"
+    module_code = "caixas"
+
+    def get_queryset(self):
+        if not user_can_module(self.request.user, self.module_code, "read"):
+            return Caixa.objects.none()
+        # Registros sem numero de caixa vao para o fim da lista.
+        return super().get_queryset().annotate(
+            _sem_numero=Case(
+                When(caixa="", then=Value(1)),
+                default=Value(0),
+                output_field=IntegerField(),
+            )
+        ).order_by("_sem_numero", "caixa", "id")
+
+    def paginate_queryset(self, queryset):
+        # Os seletores de outras telas pedem a lista completa (sem ?page=).
+        if "page" not in self.request.query_params:
+            return None
+        return super().paginate_queryset(queryset)
+
+    @action(detail=False, methods=["post"], url_path="marcar")
+    def marcar(self, request):
+        """Grava legado/obsoleto de varias caixas de uma vez (botao Salvar da tela)."""
+        ensure_module(request.user, self.module_code, "write")
+        items = request.data.get("itens")
+        if not isinstance(items, list) or not items:
+            raise ValidationError({"itens": "Informe ao menos uma caixa."})
+        if len(items) > 500:
+            raise ValidationError({"itens": "Envie no maximo 500 caixas por vez."})
+        marks = {}
+        for item in items:
+            caixa_id = item.get("id") if isinstance(item, dict) else None
+            if not isinstance(caixa_id, int) or isinstance(caixa_id, bool):
+                raise ValidationError({"itens": "Caixa invalida."})
+            legado = bool(item.get("legado"))
+            obsoleto = bool(item.get("obsoleto"))
+            if legado and obsoleto:
+                raise ValidationError(
+                    {"itens": "Caixa %s: escolha legado ou obsoleto, nao os dois." % caixa_id}
+                )
+            marks[caixa_id] = (legado, obsoleto)
+        with transaction.atomic():
+            caixas = list(Caixa.objects.filter(id__in=marks))
+            if len(caixas) != len(marks):
+                raise ValidationError({"itens": "Caixa nao encontrada."})
+            now = timezone.now()
+            for caixa in caixas:
+                caixa.legado, caixa.obsoleto = marks[caixa.id]
+                caixa.updated_at = now
+            Caixa.objects.bulk_update(caixas, ["legado", "obsoleto", "updated_at"])
+        log_activity(
+            request.user,
+            ActivityLog.Action.UPDATE,
+            "caixa",
+            entity_label="%d caixa(s)" % len(caixas),
+            detail="marcacao legado/obsoleto ids=%s" % ",".join(str(c.id) for c in caixas[:50]),
+        )
+        return Response({"atualizadas": len(caixas)})
+
+    @action(detail=False, methods=["post"], url_path="excluir")
+    def excluir(self, request):
+        """Exclui as caixas marcadas na pagina atual."""
+        ensure_module(request.user, self.module_code, "write")
+        raw_ids = request.data.get("ids")
+        if not isinstance(raw_ids, list) or not raw_ids:
+            raise ValidationError({"ids": "Informe ao menos uma caixa."})
+        if len(raw_ids) > 500:
+            raise ValidationError({"ids": "Envie no maximo 500 caixas por vez."})
+        ids = []
+        seen = set()
+        for caixa_id in raw_ids:
+            if not isinstance(caixa_id, int) or isinstance(caixa_id, bool):
+                raise ValidationError({"ids": "Caixa invalida."})
+            if caixa_id not in seen:
+                seen.add(caixa_id)
+                ids.append(caixa_id)
+        try:
+            with transaction.atomic():
+                caixas = list(Caixa.objects.filter(id__in=ids))
+                if len(caixas) != len(ids):
+                    raise ValidationError({"ids": "Caixa nao encontrada."})
+                labels = [caixa.caixa or str(caixa.pk) for caixa in caixas]
+                Caixa.objects.filter(id__in=ids).delete()
+        except ProtectedError:
+            raise ValidationError(
+                {"ids": "Alguma caixa esta vinculada e nao pode ser excluida."}
+            )
+        log_activity(
+            request.user,
+            ActivityLog.Action.DELETE,
+            "caixa",
+            entity_label="%d caixa(s)" % len(ids),
+            detail="exclusao em lote ids=%s caixas=%s"
+            % (",".join(str(item) for item in ids[:50]), ",".join(labels[:50])),
+        )
+        return Response({"excluidas": len(ids)})
+
+    def perform_create(self, serializer):
+        ensure_module(self.request.user, self.module_code, "write")
+        super().perform_create(serializer)
+
+    def perform_update(self, serializer):
+        ensure_module(self.request.user, self.module_code, "write")
+        super().perform_update(serializer)
+
+    def perform_destroy(self, instance):
+        ensure_module(self.request.user, self.module_code, "write")
+        super().perform_destroy(instance)
+
+
+class LoteViewSet(OwnedModelViewSet):
+    queryset = Lote.objects.select_related("caixa", "department").all()
+    serializer_class = LoteSerializer
+    search_fields = ("nome_do_lote", "tipo_de_lote", "caixa__caixa")
+    activity_entity = "lote"
+    module_code = "lotes"
+
+    def get_queryset(self):
+        if not user_can_module(self.request.user, self.module_code, "read"):
+            return Lote.objects.none()
+        queryset = super().get_queryset()
+        queryset = scope_by_department(queryset, self.request.user, "department")
+        department = self.request.query_params.get("department", "").strip()
+        if department:
+            if not department.isdigit():
+                raise ValidationError({"department": "Informe um identificador numerico."})
+            queryset = queryset.filter(department_id=int(department))
+        return queryset
+
+    def _default_department(self, tipo):
+        user = self.request.user
+        choices = writable_department_choices(user, tipo)
+        if len(choices) == 1:
+            return choices[0]
+        if not choices:
+            if is_guia_tipo(tipo):
+                raise PermissionDenied(MSG_GUIA)
+            raise PermissionDenied(deny_message("criar"))
+        raise ValidationError({"department": "Informe o departamento do lote."})
+
+    def perform_create(self, serializer):
+        ensure_module(self.request.user, self.module_code, "write")
+        tipo = serializer.validated_data.get("tipo_de_lote")
+        department = serializer.validated_data.get("department")
+        if department is None:
+            department = self._default_department(tipo)
+        ensure_can(self.request.user, "criar", department, tipo)
+        instance = serializer.save(created_by=self.request.user, department=department)
+        self._log_activity(ActivityLog.Action.CREATE, instance)
+
+    def perform_update(self, serializer):
+        ensure_module(self.request.user, self.module_code, "write")
+        user = self.request.user
+        instance = serializer.instance
+        ensure_can_lote(user, "editar", instance)
+        data = serializer.validated_data
+        department = data.get("department", instance.department)
+        tipo = data.get("tipo_de_lote", instance.tipo_de_lote)
+        if department != instance.department or tipo != instance.tipo_de_lote:
+            # Mudar de setor/tipo exige poder criar no destino.
+            ensure_can(user, "criar", department, tipo)
+        saved = serializer.save()
+        self._log_activity(ActivityLog.Action.UPDATE, saved)
+
+    def perform_destroy(self, instance):
+        ensure_module(self.request.user, self.module_code, "write")
+        ensure_can_lote(self.request.user, "apagar", instance)
+        self._log_activity(ActivityLog.Action.DELETE, instance)
+        instance.delete()
+
+
+class GuiaPagination(PageNumberPagination):
+    # A tabela guia tem milhoes de linhas: nunca devolver tudo de uma vez.
+    page_size = 50
+    page_size_query_param = "page_size"
+    max_page_size = 200
+
+
+class GuiaViewSet(OwnedModelViewSet):
+    queryset = Guia.objects.select_related("caixa").all()
+    serializer_class = GuiaSerializer
+    pagination_class = GuiaPagination
+    activity_entity = "guia"
+    module_code = "guias"
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        if not user_can_module(self.request.user, self.module_code, "read"):
+            return queryset.none()
+        if not user_can_guia(self.request.user, "ler"):
+            return queryset.none()
+        return self._filtered(queryset)
+
+    def perform_create(self, serializer):
+        ensure_module(self.request.user, self.module_code, "write")
+        ensure_can_guia(self.request.user, "criar")
+        super().perform_create(serializer)
+
+    def perform_update(self, serializer):
+        ensure_module(self.request.user, self.module_code, "write")
+        ensure_can_guia(self.request.user, "editar")
+        super().perform_update(serializer)
+
+    def perform_destroy(self, instance):
+        ensure_module(self.request.user, self.module_code, "write")
+        ensure_can_guia(self.request.user, "apagar")
+        super().perform_destroy(instance)
+
+    @action(detail=True, methods=["get"])
+    def pdf(self, request, pk=None):
+        """PDF (ou imagem) da guia: local, Wasabi ou Swift legado."""
+        ensure_module(request.user, self.module_code, "read")
+        guide = self.get_object()
+        try:
+            loaded = load_guide_file(guide)
+        except GuideFileError as error:
+            return Response({"detail": str(error)}, status=error.status_code)
+        extension = "pdf" if loaded.content_type == "application/pdf" else "bin"
+        response = _inline_file_response(
+            loaded.data, loaded.content_type, "guia-%s.%s" % (_safe_filename(guide.guia), extension)
+        )
+        response["X-RedGED-Origem"] = loaded.source
+        log_activity(
+            request.user,
+            ActivityLog.Action.EXPORT,
+            "guia",
+            entity_id=guide.pk,
+            entity_label=label_for_instance(guide),
+            detail="visualizacao/download pdf | origem=%s" % loaded.source,
+        )
+        return response
+
+    @action(detail=False, methods=["get"], url_path="buscar")
+    def buscar(self, request):
+        """Busca unificada no DB_REDGED: Guia + GuiaLegado (sem Oracle). PDF no Wasabi."""
+        ensure_module(request.user, self.module_code, "read")
+        ensure_can_guia(request.user, "ler")
+        params = request.query_params
+        guia = str(params.get("guia", "")).strip()
+        if len(guia) > 25:
+            return Response({"detail": "Numero de guia invalido."}, status=400)
+
+        text_filters = {}
+        for name, field in (
+            ("linha", "linha"),
+            ("matricula", "matricula_motorista"),
+            ("motorista", "nome_motorista"),
+            ("carro", "carro"),
+            ("empresa", "empresa"),
+            ("placa", "placa"),
+            ("arquivo", "arquivo"),
+        ):
+            value = str(params.get(name, "")).strip()
+            if len(value) > 100:
+                return Response({"detail": "Filtro %s muito longo." % name}, status=400)
+            if value:
+                text_filters[name] = (field, value)
+
+        caixa = str(params.get("caixa", "")).strip()
+        if len(caixa) > 64:
+            return Response({"detail": "Filtro caixa muito longo."}, status=400)
+        free_text = str(params.get("q", "")).strip()
+        if len(free_text) > 100:
+            return Response({"detail": "Busca livre muito longa."}, status=400)
+        raw_page = str(params.get("page", "1")).strip()
+        raw_size = str(params.get("page_size", "50")).strip()
+        if not (raw_page.isdigit() and raw_size.isdigit() and int(raw_page) >= 1):
+            return Response({"detail": "Pagina invalida."}, status=400)
+        page_number = int(raw_page)
+        page_size = max(1, min(int(raw_size), 200))
+        raw_year = str(params.get("ano", "")).strip()
+        year = None
+        if raw_year:
+            if not (raw_year.isdigit() and len(raw_year) == 4):
+                return Response({"detail": "Ano invalido. Use 4 digitos."}, status=400)
+            year = int(raw_year)
+
+        raw_start = str(params.get("data_inicial", "")).strip()
+        raw_end = str(params.get("data_final", "")).strip()
+        start = parse_date(raw_start) if raw_start else None
+        end = parse_date(raw_end) if raw_end else None
+        if raw_start and start is None:
+            return Response({"detail": "Data inicial invalida. Use YYYY-MM-DD."}, status=400)
+        if raw_end and end is None:
+            return Response({"detail": "Data final invalida. Use YYYY-MM-DD."}, status=400)
+        start = start or end
+        end = end or start
+        if start and end and end < start:
+            return Response(
+                {"detail": "A data final deve ser igual ou posterior a data inicial."},
+                status=400,
+            )
+        # Sem um desses filtros a consulta varreria toda a tabela guia (milhoes de linhas).
+        # A busca livre sozinha vale: no legado procura em tudo e na guia so por campos indexados.
+        guia_anchored = bool(
+            guia
+            or start is not None
+            or year is not None
+            or caixa
+            or "matricula" in text_filters
+            or "carro" in text_filters
+        )
+        if not (guia_anchored or free_text):
+            return Response(
+                {
+                    "detail": (
+                        "Informe o numero da guia, um periodo, o ano, a caixa, "
+                        "a matricula, o carro ou a busca livre."
+                    )
+                },
+                status=400,
+            )
+        partial_free_text = bool(free_text) and not guia_anchored
+
+        # Limite de registros lidos por base; a lista e paginada em memoria.
+        max_rows = 5000
+
+        def caixa_variants(value):
+            # Caixas aparecem com 5 ou 6 digitos e zero a esquerda (04281 / 4281).
+            bare = value.lstrip("0")
+            if not value.isdigit() or not bare:
+                return {value}
+            return {value, bare, bare.zfill(5), bare.zfill(6)}
+
+        caixa_values = caixa_variants(caixa) if caixa else None
+        if caixa_values and not (
+            Caixa.objects.filter(caixa__in=caixa_values).exists()
+            or GuiaLegado.objects.filter(caixa__in=caixa_values).exists()
+        ):
+            return Response(
+                {
+                    "results": [],
+                    "total": 0,
+                    "truncated": False,
+                    "limit": max_rows,
+                    "digitalizadas": 0,
+                    "page": 1,
+                    "page_size": page_size,
+                    "pages": 0,
+                    "aviso": "A caixa %s nao existe." % caixa,
+                }
+            )
+
+        def matricula_variants(value):
+            # Matriculas aparecem com e sem zero a esquerda (76068 / 076068).
+            bare = value.lstrip("0") or value
+            return {value, bare, "0" + bare}
+
+        def apply_filters(qs, date_field, caixa_lookup, legado):
+            if guia:
+                qs = qs.filter(guia=guia)
+            if start is not None:
+                qs = qs.filter(**{"%s__gte" % date_field: start, "%s__lte" % date_field: end})
+            if year is not None:
+                if legado:
+                    qs = qs.filter(ano=year)
+                else:
+                    qs = qs.filter(
+                        **{
+                            "%s__gte" % date_field: date(year, 1, 1),
+                            "%s__lte" % date_field: date(year, 12, 31),
+                        }
+                    )
+            if caixa_values:
+                qs = qs.filter(**{caixa_lookup: caixa_values})
+            for name, (field, value) in text_filters.items():
+                if not legado and name == "matricula":
+                    condition = Q()
+                    for variant in matricula_variants(value):
+                        condition |= Q(**{"%s__istartswith" % field: variant})
+                    qs = qs.filter(condition)
+                elif not legado and name == "carro":
+                    qs = qs.filter(**{"%s__istartswith" % field: value})
+                else:
+                    qs = qs.filter(**{"%s__icontains" % field: value})
+            if free_text:
+                condition = Q()
+                if legado:
+                    for field in GuiaLegadoViewSet.search_fields:
+                        condition |= Q(**{"%s__icontains" % field: free_text})
+                elif guia_anchored:
+                    for field in GuiaViewSet.search_fields + ("arquivo",):
+                        condition |= Q(**{"%s__icontains" % field: free_text})
+                else:
+                    condition = Q(guia=free_text) | Q(carro__istartswith=free_text)
+                    for variant in matricula_variants(free_text):
+                        condition |= Q(matricula_motorista__istartswith=variant)
+                qs = qs.filter(condition)
+            return qs
+
+        results = []
+        by_code = {}
+
+        guia_qs = apply_filters(
+            Guia.objects.select_related("caixa").all(),
+            "data_guia",
+            "caixa__caixa__in",
+            False,
+        ).order_by("-data_guia", "-id")[: max_rows + 1]
+        guia_rows = list(guia_qs)
+        truncated = len(guia_rows) > max_rows
+        for guide in guia_rows[:max_rows]:
+            code = guide.guia or ""
+            if code and code in by_code:
+                continue
+            arquivo = (guide.arquivo or "").strip()
+            item = {
+                "id": "g-%s" % guide.id,
+                "guia": code,
+                "empresa": guide.empresa or "",
+                "data_guia": guide.data_guia.isoformat() if guide.data_guia else "",
+                "linha": guide.linha or "",
+                "carro": guide.carro or "",
+                "placa": guide.placa or "",
+                "matricula_motorista": guide.matricula_motorista or "",
+                "nome_motorista": guide.nome_motorista or "",
+                "situacao": "digitalizada" if arquivo else "nao_digitalizada",
+                "guia_id": guide.id,
+                "legado_id": None,
+                "arquivo": arquivo,
+                "caixa_nome": guide.caixa.caixa if guide.caixa_id else "",
+            }
+            results.append(item)
+            if code:
+                by_code[code] = item
+
+        legado_qs = apply_filters(
+            GuiaLegado.objects.all(), "data_viagem", "caixa__in", True
+        ).order_by("-data_viagem", "-id")[: max_rows + 1]
+        legado_rows = list(legado_qs)
+        if len(legado_rows) > max_rows:
+            truncated = True
+        for leg in legado_rows[:max_rows]:
+            code = leg.guia or ""
+            existing = by_code.get(code) if code else None
+            arquivo = (leg.arquivo or "").strip()
+            if existing is not None:
+                existing["legado_id"] = leg.id
+                if not existing.get("arquivo") and arquivo:
+                    existing["arquivo"] = arquivo
+                    if existing.get("situacao") == "nao_digitalizada":
+                        existing["situacao"] = "legado"
+                continue
+            item = {
+                "id": "l-%s" % leg.id,
+                "guia": code,
+                "empresa": leg.empresa or "",
+                "data_guia": leg.data_viagem.isoformat() if leg.data_viagem else "",
+                "linha": leg.linha or "",
+                "carro": leg.carro or "",
+                "placa": leg.placa or "",
+                "matricula_motorista": leg.matricula_motorista or "",
+                "nome_motorista": leg.nome_motorista or "",
+                "situacao": "legado",
+                "guia_id": None,
+                "legado_id": leg.id,
+                "arquivo": arquivo,
+                "caixa_nome": leg.caixa or "",
+            }
+            results.append(item)
+            if code:
+                by_code[code] = item
+
+        # Mais recentes primeiro; sort estavel preserva a ordem dentro da mesma data.
+        results.sort(key=lambda item: item["data_guia"], reverse=True)
+        total = len(results)
+        pages = max(1, -(-total // page_size))
+        offset = (page_number - 1) * page_size
+        page_items = results[offset : offset + page_size]
+
+        # Marcacoes da caixa (legado/obsoleta) vem do cadastro em Caixas, ligado pelo numero.
+        wanted = set()
+        for item in page_items:
+            if item["caixa_nome"]:
+                wanted |= caixa_variants(item["caixa_nome"])
+        flags = {}
+        if wanted:
+            for number, is_legado, is_obsoleto in Caixa.objects.filter(
+                caixa__in=wanted
+            ).values_list("caixa", "legado", "obsoleto"):
+                key = number.lstrip("0") or number
+                current = flags.get(key, (False, False))
+                flags[key] = (current[0] or is_legado, current[1] or is_obsoleto)
+        for item in page_items:
+            number = item["caixa_nome"]
+            legado_flag, obsoleta_flag = flags.get(number.lstrip("0") or number, (False, False))
+            item["caixa_legado"] = legado_flag
+            item["caixa_obsoleta"] = obsoleta_flag
+
+        return Response(
+            {
+                "results": page_items,
+                "total": total,
+                "page": page_number,
+                "page_size": page_size,
+                "pages": pages,
+                "truncated": truncated,
+                "limit": max_rows,
+                "parcial": partial_free_text,
+                "digitalizadas": sum(
+                    1 for item in results if item["situacao"] == "digitalizada"
+                ),
+            }
+        )
+
+    @action(detail=False, methods=["get"], url_path="juntar-pdf")
+    def juntar_pdf(self, request):
+        """Junta os PDFs das guias marcadas (botao Enviar do ged-openrio)."""
+        ensure_module(request.user, self.module_code, "execute")
+        raw_ids = [item.strip() for item in request.query_params.get("ids", "").split(",")]
+        ids = []
+        for item in raw_ids:
+            if not item:
+                continue
+            if not item.isdigit():
+                raise ValidationError({"ids": "Use ids numericos separados por virgula."})
+            if int(item) not in ids:
+                ids.append(int(item))
+        if not ids:
+            raise ValidationError({"ids": "Selecione ao menos uma guia."})
+        if len(ids) > MAX_MERGE_GUIDES:
+            raise ValidationError(
+                {"ids": "Selecione no maximo %d guias por vez." % MAX_MERGE_GUIDES}
+            )
+        found = {guide.id: guide for guide in self.get_queryset().filter(id__in=ids)}
+        guides = [found[item] for item in ids if item in found]
+        if not guides:
+            return Response({"detail": "Guias nao encontradas."}, status=404)
+        try:
+            data, skipped = merge_guide_files(guides)
+        except GuideFileError as error:
+            return Response({"detail": str(error)}, status=error.status_code)
+        log_activity(
+            request.user,
+            ActivityLog.Action.EXPORT,
+            "guia",
+            entity_label="%d guia(s)" % len(guides),
+            detail="juntar-pdf ids=%s skipped=%d" % (
+                ",".join(str(g.pk) for g in guides),
+                len(skipped),
+            ),
+        )
+        response = _inline_file_response(
+            data, "application/pdf", "guias-%d.pdf" % (len(guides) - len(skipped))
+        )
+        response["X-RedGED-Ignoradas"] = str(len(skipped))
+        return response
+
+    search_fields = (
+        "guia",
+        "empresa",
+        "linha",
+        "carro",
+        "placa",
+        "matricula_motorista",
+        "nome_motorista",
+    )
+
+    def _filtered(self, queryset):
+        for parameter, lookup in (
+            ("guia", "guia__istartswith"),
+            ("matricula", "matricula_motorista__istartswith"),
+            ("linha", "linha__icontains"),
+            ("motorista", "nome_motorista__icontains"),
+            ("carro", "carro__istartswith"),
+        ):
+            value = self.request.query_params.get(parameter, "").strip()
+            if value:
+                queryset = queryset.filter(**{lookup: value})
+
+        for parameter, lookup in (
+            ("data_inicial", "data_guia__gte"),
+            ("data_final", "data_guia__lte"),
+        ):
+            value = self.request.query_params.get(parameter, "").strip()
+            if value:
+                parsed = parse_date(value)
+                if parsed is None:
+                    raise ValidationError({parameter: "Use o formato YYYY-MM-DD."})
+                queryset = queryset.filter(**{lookup: parsed})
+        return queryset
+
+
+class GuiaLegadoViewSet(OwnedModelViewSet):
+    """Consulta LEGADO > GUIAS; PDF somente Wasabi (redged/legado/)."""
+
+    queryset = GuiaLegado.objects.all()
+    serializer_class = GuiaLegadoSerializer
+    pagination_class = GuiaPagination
+    http_method_names = ["get", "head", "options"]
+    activity_entity = "guia_legado"
+    module_code = "guias_legado"
+    search_fields = (
+        "guia",
+        "empresa",
+        "linha",
+        "carro",
+        "placa",
+        "matricula_motorista",
+        "nome_motorista",
+        "matricula_cobrador",
+        "nome_cobrador",
+        "caixa",
+        "arquivo",
+    )
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        # A tela Guias (busca unificada) tambem abre o PDF legado.
+        if not (
+            user_can_module(self.request.user, self.module_code, "read")
+            or user_can_module(self.request.user, "guias", "read")
+        ):
+            return queryset.none()
+        # Linhas com metadado (data) primeiro; orfaos sem Guia no fim
+        queryset = queryset.order_by("-data_viagem", "-id")
+        ano = self.request.query_params.get("ano", "").strip()
+        if ano.isdigit():
+            queryset = queryset.filter(ano=int(ano))
+        caixa = self.request.query_params.get("caixa", "").strip()
+        if caixa:
+            queryset = queryset.filter(caixa__icontains=caixa)
+        # Busca avancada: cada campo preenchido refina o resultado (AND).
+        for parameter, lookup in (
+            ("guia", "guia__icontains"),
+            ("arquivo", "arquivo__icontains"),
+            ("empresa", "empresa__icontains"),
+            ("linha", "linha__icontains"),
+            ("carro", "carro__icontains"),
+            ("motorista", "nome_motorista__icontains"),
+            ("matricula", "matricula_motorista__icontains"),
+        ):
+            value = self.request.query_params.get(parameter, "").strip()
+            if len(value) > 100:
+                raise ValidationError({parameter: "Valor muito longo."})
+            if value:
+                queryset = queryset.filter(**{lookup: value})
+        for parameter, lookup in (
+            ("data_inicial", "data_viagem__gte"),
+            ("data_final", "data_viagem__lte"),
+        ):
+            value = self.request.query_params.get(parameter, "").strip()
+            if value:
+                parsed = parse_date(value)
+                if parsed is None:
+                    raise ValidationError({parameter: "Use o formato YYYY-MM-DD."})
+                queryset = queryset.filter(**{lookup: parsed})
+        return queryset
+
+    @action(detail=True, methods=["get"])
+    def pdf(self, request, pk=None):
+        # Busca unificada em Guias: quem le guias tambem pode abrir PDF legado
+        if not (
+            user_can_module(request.user, self.module_code, "read")
+            or user_can_module(request.user, "guias", "read")
+        ):
+            ensure_module(request.user, self.module_code, "read")
+        guide = self.get_object()
+        try:
+            loaded = load_guia_legado_file(guide)
+        except GuideFileError as error:
+            return Response({"detail": str(error)}, status=error.status_code)
+        extension = "pdf" if loaded.content_type == "application/pdf" else "bin"
+        response = _inline_file_response(
+            loaded.data,
+            loaded.content_type,
+            "guia-legado-%s.%s" % (_safe_filename(guide.guia), extension),
+        )
+        response["X-RedGED-Origem"] = loaded.source
+        log_activity(
+            request.user,
+            ActivityLog.Action.EXPORT,
+            "guia_legado",
+            entity_id=guide.pk,
+            entity_label=label_for_instance(guide),
+            detail="visualizacao pdf legado | origem=%s" % loaded.source,
+        )
+        return response
+
+
+class LoteDeGuiaViewSet(OwnedModelViewSet):
+    queryset = LoteDeGuia.objects.select_related("caixa", "lote", "status").all()
+    serializer_class = LoteDeGuiaSerializer
+    activity_entity = "guia_lote"
+    module_code = "guias_lote"
+    search_fields = (
+        "guia",
+        "empresa",
+        "linha",
+        "carro",
+        "placa",
+        "matricula_motorista",
+        "nome_motorista",
+        "lote__nome_do_lote",
+    )
+
+    _filtered = GuiaViewSet._filtered
+
+    def get_queryset(self):
+        if not user_can_module(self.request.user, self.module_code, "read"):
+            return LoteDeGuia.objects.none()
+        queryset = super().get_queryset()
+        queryset = scope_by_department(queryset, self.request.user, "lote__department")
+        queryset = self._filtered(queryset)
+        lote_id = self.request.query_params.get("lote_id", "").strip()
+        if lote_id:
+            if not lote_id.isdigit():
+                raise ValidationError({"lote_id": "Informe um identificador numerico."})
+            queryset = queryset.filter(lote_id=int(lote_id))
+        status_id = self.request.query_params.get("status_id", "").strip()
+        if status_id:
+            if not status_id.isdigit():
+                raise ValidationError({"status_id": "Informe um identificador numerico."})
+            queryset = queryset.filter(status_id=int(status_id))
+        return queryset
+
+    @staticmethod
+    def _ensure_guia_lote(user, acao, lote):
+        # Guia sempre exige departamento com pode_guia (Operacional).
+        ensure_can(
+            user,
+            acao,
+            lote.department_id if lote is not None else None,
+            Lote.Tipo.GUIA_1,
+        )
+
+    def perform_create(self, serializer):
+        ensure_module(self.request.user, self.module_code, "write")
+        self._ensure_guia_lote(
+            self.request.user, "criar", serializer.validated_data.get("lote")
+        )
+        super().perform_create(serializer)
+
+    def perform_update(self, serializer):
+        # Alterar status/dados = write; conferencia operacional tambem exige modulo conferencia no front.
+        ensure_module(self.request.user, self.module_code, "write")
+        user = self.request.user
+        self._ensure_guia_lote(user, "editar", serializer.instance.lote)
+        new_lote = serializer.validated_data.get("lote", serializer.instance.lote)
+        if new_lote != serializer.instance.lote:
+            self._ensure_guia_lote(user, "criar", new_lote)
+        super().perform_update(serializer)
+
+    def perform_destroy(self, instance):
+        ensure_module(self.request.user, self.module_code, "write")
+        _require_editor(self.request)
+        self._ensure_guia_lote(self.request.user, "apagar", instance.lote)
+        if _guide_status_blocks_deletion(instance):
+            raise ValidationError(
+                {
+                    "detail": (
+                        "Guia ja conferida; use Conferencia de lotes ou "
+                        "contate administrador."
+                    )
+                }
+            )
+        for document in list(instance.documentos.all()):
+            _delete_scan_document_instance(document)
+        self._log_activity(ActivityLog.Action.DELETE, instance)
+        instance.delete()
+
+
+class ScanDocumentViewSet(OwnedModelViewSet):
+    queryset = ScanDocument.objects.select_related(
+        "lote", "guia_vinculada", "guia_vinculada__status", "created_by"
+    ).all()
+    serializer_class = ScanDocumentSerializer
+    search_fields = ("nome_original", "codigo_detectado", "lote__nome_do_lote")
+    activity_entity = "documento"
+    module_code = "digitalizacao"
+
+    def get_queryset(self):
+        if not user_can_module(self.request.user, self.module_code, "read"):
+            return ScanDocument.objects.none()
+        queryset = super().get_queryset()
+        queryset = scope_by_department(queryset, self.request.user, "lote__department")
+        lote_id = self.request.query_params.get("lote_id", "").strip()
+        if lote_id:
+            if not lote_id.isdigit():
+                raise ValidationError({"lote_id": "Informe um identificador numerico."})
+            queryset = queryset.filter(lote_id=int(lote_id))
+        return queryset
+
+    _READ_ACTIONS = ("retrieve", "arquivo", "pre_visualizar_registro")
+
+    def get_object(self):
+        document = super().get_object()
+        if self.action in self._READ_ACTIONS:
+            acao = "ler"  # inclui a entrega do PDF para impressao
+        elif self.action == "destroy":
+            acao = "apagar"
+        else:
+            acao = "editar"
+        ensure_can_lote(self.request.user, acao, document.lote)
+        return document
+
+    def create(self, request, *args, **kwargs):
+        ensure_module(request.user, self.module_code, "write")
+        _require_editor(request)
+        lote_id = request.data.get("lote")
+        if not str(lote_id or "").isdigit():
+            raise ValidationError({"lote": "Selecione um lote valido."})
+        lote = get_object_or_404(Lote.objects.select_related("department"), pk=int(lote_id))
+        ensure_can_lote(request.user, "criar", lote)
+        document = _create_scan_document(
+            lote, request.FILES.get("arquivo"), request.user
+        )
+        reading = _process_document_reading(document, request.user)
+        document.refresh_from_db()
+        payload = self.get_serializer(document).data
+        registration = _registration_payload(reading.get("registration"))
+        if registration:
+            payload["registro_guia"] = registration
+        if not reading.get("ok"):
+            payload["leitura_erro"] = reading.get("error")
+        return Response(payload, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=["get"])
+    def arquivo(self, request, pk=None):
+        document = self.get_object()
+        if not document.arquivo:
+            return Response(
+                {"detail": "Documento sem arquivo anexado."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        content_type = _document_content_type(document)
+        file_handle = document.arquivo.open("rb")
+        response = FileResponse(
+            file_handle,
+            as_attachment=False,
+            filename=_inline_filename(document, content_type),
+            content_type=content_type,
+        )
+        # Permite exibir o arquivo no iframe do modal (mesma origem); o restante
+        # do sistema continua com X-Frame-Options: DENY.
+        response["X-Frame-Options"] = "SAMEORIGIN"
+        log_activity(
+            request.user,
+            ActivityLog.Action.EXPORT,
+            "documento",
+            entity_id=document.pk,
+            entity_label=label_for_instance(document),
+            detail="visualizacao arquivo digitalizado",
+        )
+        return response
+
+    @action(detail=True, methods=["post"], url_path="processar-ocr")
+    def processar_ocr(self, request, pk=None):
+        ensure_module(request.user, self.module_code, "execute")
+        _require_editor(request)
+        document = self.get_object()
+        reading = _process_document_reading(document, request.user)
+        document.refresh_from_db()
+        if not reading.get("ok"):
+            return Response(
+                {
+                    "detail": reading.get("error"),
+                    "documento": self.get_serializer(document).data,
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        payload = self.get_serializer(document).data
+        registration = _registration_payload(reading.get("registration"))
+        if registration:
+            payload["registro_guia"] = registration
+        return Response(payload)
+
+    @action(detail=True, methods=["get"], url_path="pre-visualizar-registro")
+    def pre_visualizar_registro(self, request, pk=None):
+        document = self.get_object()
+        guide_code = str(request.query_params.get("guia", "")).strip()
+        preview = preview_registration(document, guide_code)
+        preview["documento_id"] = document.id
+        preview["arquivo_url"] = self.get_serializer(document).data.get("arquivo_url")
+        return Response(preview)
+
+    @action(detail=True, methods=["patch"], url_path="corrigir-leitura")
+    def corrigir_leitura(self, request, pk=None):
+        _require_editor(request)
+        document = self.get_object()
+        guide_code = str(request.data.get("guia", "")).strip()
+        if not guide_code or len(guide_code) > 255:
+            raise ValidationError({"guia": "Informe um numero de guia valido."})
+        apply_reading_correction(document, guide_code)
+        if document.guia_vinculada_id and document.guia_vinculada.guia != guide_code:
+            guide = document.guia_vinculada
+            guide.guia = guide_code
+            guide.save(update_fields=["guia"])
+        document.refresh_from_db()
+        return Response(self.get_serializer(document).data)
+
+    @action(detail=True, methods=["post"], url_path="registrar-guia")
+    def registrar_guia(self, request, pk=None):
+        _require_editor(request)
+        document = self.get_object()
+        guide_code = str(request.data.get("guia", "")).strip()
+        manual = bool(request.data.get("manual", True))
+        overrides = {}
+        for field in (
+            "data_guia",
+            "empresa",
+            "linha",
+            "carro",
+            "placa",
+            "matricula_motorista",
+            "nome_motorista",
+        ):
+            if field in request.data:
+                overrides[field] = request.data.get(field)
+        result = register_document_guide(
+            document,
+            guide_code,
+            request.user,
+            mode="manual" if manual else "auto",
+            manual=manual,
+            overrides=overrides or None,
+            prefer_existing=True,
+        )
+        document.refresh_from_db()
+        return Response(
+            {
+                "ok": result["ok"],
+                "status": result["status"],
+                "missing_fields": result["missing_fields"],
+                "oracle_found": result["oracle_found"],
+                "oracle_status": result["oracle_status"],
+                "guia_id": result["guia_id"],
+                "documento": self.get_serializer(document).data,
+            },
+            status=status.HTTP_200_OK if result["ok"] else status.HTTP_202_ACCEPTED,
+        )
+
+    @action(detail=True, methods=["post"], url_path="vincular-guia")
+    def vincular_guia(self, request, pk=None):
+        _require_editor(request)
+        document = self.get_object()
+        if document.guia_vinculada_id:
+            return Response(self.get_serializer(document).data)
+
+        guide_code = str(request.data.get("guia", "")).strip()
+        if not guide_code or len(guide_code) > 255:
+            raise ValidationError({"guia": "Informe um numero de guia valido."})
+        if not link_document_to_guia(
+            document, guide_code, request.user, prefer_existing=True
+        ):
+            raise ValidationError(
+                {"guia": "Nao foi possivel vincular esta guia ao documento."}
+            )
+        document.refresh_from_db()
+        return Response(self.get_serializer(document).data, status=status.HTTP_201_CREATED)
+
+    def perform_destroy(self, instance):
+        _require_editor(self.request)
+        guide = instance.guia_vinculada
+        guide_id = instance.guia_vinculada_id
+        if guide and _guide_status_blocks_deletion(guide):
+            raise ValidationError(
+                {
+                    "detail": (
+                        "Guia ja conferida; use Conferencia de lotes ou "
+                        "contate administrador."
+                    )
+                }
+            )
+        self._log_activity(ActivityLog.Action.DELETE, instance)
+        _delete_scan_document_instance(instance)
+        if guide_id and not ScanDocument.objects.filter(
+            guia_vinculada_id=guide_id
+        ).exists():
+            LoteDeGuia.objects.filter(pk=guide_id).delete()
+
+
+@api_view(["GET"])
+@permission_classes([GEDGroupPermission])
+def scanner_devices(request):
+    try:
+        capabilities = scanner_capabilities()
+        # O aplicativo usa somente o scanner local da impressora (USB/TWAIN/WIA).
+        scan_result = list_scanners(local_only=True)
+        devices = [
+            item
+            for item in scan_result.devices
+            if item.get("source") != "network"
+            and item.get("location") != "network"
+            and (item.get("driver") or item.get("interface") or "").lower() != "escl"
+        ]
+        return Response(
+            {
+                "devices": devices,
+                "device_count": len(devices),
+                "network_device_count": 0,
+                "discovery": scan_result.discovery,
+                "warnings": scan_result.warnings,
+                "discovery_summary": scan_result.discovery_summary,
+                "deep_scan": False,
+                "mdns_scan": False,
+                "auto_discovery": False,
+                "network_refresh": False,
+                "local_only": True,
+                "refreshed_at": timezone.now().isoformat(),
+                "default_device": get_default_scanner_device(),
+                "backend": capabilities["backend"],
+                "capabilities": capabilities,
+                "agent": scanner_agent_info(request),
+                "wasabi": wasabi_status_for_api(),
+            }
+        )
+    except RuntimeError as error:
+        return Response({"detail": str(error)}, status=503)
+
+
+@api_view(["GET"])
+@permission_classes([GEDGroupPermission])
+def ocr_status(request):
+    payload = get_ocr_status()
+    payload.update(get_barcode_status())
+    payload["refreshed_at"] = timezone.now().isoformat()
+    return Response(payload)
+
+
+@api_view(["POST"])
+@permission_classes([GEDGroupPermission])
+def append_escl_network_host(request):
+    _require_editor(request)
+    raw = str(request.data.get("hosts") or request.data.get("host") or "").strip()
+    if not raw:
+        raise ValidationError({"hosts": "Informe um IP ou hostname do multifuncional."})
+    merged = append_escl_network_hosts(raw)
+    return Response(
+        {
+            "hosts": merged,
+            "escl_network_hosts": "\n".join(merged),
+        }
+    )
+
+
+@api_view(["POST"])
+@permission_classes([GEDGroupPermission])
+def scan_into_lot(request, lote_id):
+    ensure_module(request.user, "digitalizacao", "execute")
+    _require_editor(request)
+    lote = _get_lote_for(request, lote_id, "criar")
+    try:
+        device = _resolve_scanner_device(request)
+    except RuntimeError as error:
+        return Response({"detail": str(error)}, status=503)
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="redged-scan-") as directory:
+            output_path = Path(directory) / "digitalizacao.pdf"
+            scan_pdf(device, str(output_path))
+            upload = ContentFile(output_path.read_bytes(), name="digitalizacao.pdf")
+            document = _create_scan_document(
+                lote,
+                upload,
+                request.user,
+                filename="Digitalizacao do scanner",
+            )
+            _process_document_reading(document, request.user)
+            document.refresh_from_db()
+    except (RuntimeError, OSError, ValidationError) as error:
+        detail = error.detail if isinstance(error, ValidationError) else str(error)
+        return Response({"detail": detail}, status=503)
+    return Response(
+        ScanDocumentSerializer(document, context={"request": request}).data,
+        status=status.HTTP_201_CREATED,
+    )
+
+
+@api_view(["POST"])
+@permission_classes([GEDGroupPermission])
+def scan_batch_into_lot(request, lote_id):
+    ensure_module(request.user, "digitalizacao", "execute")
+    _require_editor(request)
+    lote = _get_lote_for(request, lote_id, "criar")
+    try:
+        device = _resolve_scanner_device(request)
+    except RuntimeError as error:
+        return Response({"detail": str(error)}, status=503)
+
+    source = str(request.data.get("source") or _default_scan_source()).strip().lower()
+    try:
+        dpi = int(request.data.get("dpi") or _default_scan_dpi())
+    except (TypeError, ValueError):
+        dpi = _default_scan_dpi()
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="redged-batch-scan-") as directory:
+            pdf_paths = scan_batch_split_pdf(
+                device, directory, source=source, dpi=dpi
+            )
+            documents = []
+            for index, pdf_path in enumerate(pdf_paths, start=1):
+                pdf_file = Path(pdf_path)
+                upload = ContentFile(
+                    pdf_file.read_bytes(),
+                    name=pdf_file.name,
+                )
+                documents.append(
+                    _create_scan_document(
+                        lote,
+                        upload,
+                        request.user,
+                        filename="Guia %s" % index,
+                    )
+                )
+    except ValidationError:
+        raise
+    except (RuntimeError, OSError, ValueError) as error:
+        return Response({"detail": str(error)}, status=503)
+
+    serializer = ScanDocumentSerializer(
+        documents, many=True, context={"request": request}
+    )
+    return Response(
+        {"pages_scanned": len(documents), "documentos": serializer.data},
+        status=status.HTTP_201_CREATED,
+    )
+
+
+@api_view(["POST"])
+@permission_classes([GEDGroupPermission])
+def process_lote(request, lote_id):
+    ensure_module(request.user, "digitalizacao", "execute")
+    _require_editor(request)
+    lote = _get_lote_for(request, lote_id, "editar")
+    documents = ScanDocument.objects.filter(
+        lote=lote, guia_vinculada__isnull=True
+    ).order_by("id")
+    summary = {
+        "processados": 0,
+        "vinculados": 0,
+        "registrados": 0,
+        "revisao": 0,
+        "oracle_erro": 0,
+        "erros": [],
+    }
+
+    if str(request.query_params.get("reprocessar", "")).strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    ):
+        summary["reprocessados"] = 0
+        pending_documents = ScanDocument.objects.filter(
+            lote=lote,
+            guia_vinculada__isnull=False,
+            guia_vinculada__status__name="Aguardando conferencia",
+        ).exclude(codigo_detectado="").order_by("id")
+        for document in pending_documents:
+            summary["reprocessados"] += 1
+            try:
+                result = register_document_guide(
+                    document,
+                    document.codigo_detectado,
+                    request.user,
+                    mode="auto",
+                    prefer_existing=True,
+                )
+            except Exception as error:  # noqa: BLE001
+                summary["erros"].append(
+                    {
+                        "documento_id": document.id,
+                        "detail": _registration_failure_message(error),
+                    }
+                )
+                continue
+            if result.get("ok"):
+                summary["registrados"] += 1
+            else:
+                summary["revisao"] += 1
+                if result.get("oracle_status") == "unavailable":
+                    summary["oracle_erro"] += 1
+
+    for document in documents:
+        summary["processados"] += 1
+        reading = _process_document_reading(document, request.user)
+        document.refresh_from_db()
+        if not reading.get("ok"):
+            summary["erros"].append(
+                {
+                    "documento_id": document.id,
+                    "detail": reading.get("error") or "Falha no OCR.",
+                }
+            )
+            continue
+        if document.status_processamento == ScanDocument.ProcessingStatus.FAILED:
+            summary["erros"].append(
+                {
+                    "documento_id": document.id,
+                    "detail": document.erro_processamento or "Falha no OCR.",
+                }
+            )
+            continue
+
+        registration = reading.get("registration")
+        code = (document.codigo_detectado or "").strip()
+        if not code:
+            summary["revisao"] += 1
+            continue
+        if registration:
+            if registration.get("guia_id"):
+                summary["vinculados"] += 1
+            if registration.get("ok"):
+                summary["registrados"] += 1
+            else:
+                summary["revisao"] += 1
+                if registration.get("oracle_status") == "unavailable":
+                    summary["oracle_erro"] += 1
+            continue
+        result = register_document_guide(
+            document, code, request.user, mode="auto", prefer_existing=True
+        )
+        if result.get("guia_id"):
+            summary["vinculados"] += 1
+        if result.get("ok"):
+            summary["registrados"] += 1
+        else:
+            summary["revisao"] += 1
+            if result.get("oracle_status") == "unavailable":
+                summary["oracle_erro"] += 1
+
+    return Response(summary)
+
+
+@api_view(["POST"])
+@permission_classes([GEDGroupPermission])
+def send_lote(request, lote_id):
+    """Passo 4 (legado): envia guias Registradas do lote para a tabela definitiva."""
+    ensure_module(request.user, "digitalizacao", "execute")
+    _require_editor(request)
+    lote = _get_lote_for(request, lote_id, "editar")
+    log_activity(
+        request.user,
+        ActivityLog.Action.EXPORT,
+        "lote",
+        entity_id=lote.pk,
+        entity_label=label_for_instance(lote),
+        detail="envio lote para base definitiva",
+    )
+    if request.query_params.get("stream") == "1":
+
+        def event_stream():
+            for event in iter_send_lot_to_database(lote, request.user):
+                yield json.dumps(event, ensure_ascii=False) + "\n"
+
+        return StreamingHttpResponse(event_stream(), content_type="application/x-ndjson")
+    return Response(send_lot_to_database(lote, request.user))
+
+
+@api_view(["GET"])
+@permission_classes([GEDGroupPermission])
+def operational_report(request):
+    ensure_module(request.user, "relatorios", "read")
+    log_activity(
+        request.user,
+        ActivityLog.Action.EXPORT,
+        "relatorio",
+        entity_label="operacional",
+        detail="consulta relatorio operacional",
+    )
+    user = request.user
+    scoped_lotes = scope_by_department(Lote.objects.all(), user, "department")
+    scoped_guias = scope_by_department(
+        LoteDeGuia.objects.all(), user, "lote__department"
+    )
+    scoped_docs = scope_by_department(
+        ScanDocument.objects.all(), user, "lote__department"
+    )
+    lots = scoped_lotes.annotate(
+        guias_count=Count("guias", distinct=True),
+        documentos_count=Count("documentos_digitalizados", distinct=True),
+    ).values("id", "nome_do_lote", "tipo_de_lote", "guias_count", "documentos_count")
+    oracle_ready = is_oracle_configured() and ping_oracle()
+    report = {
+        "oracle_integrado": oracle_ready,
+        "observacao": (
+            "Relatorio combina registros locais do RedGED com consultas ao Oracle "
+            "Globus quando a integracao esta ativa."
+            if oracle_ready
+            else (
+                "Relatorio baseado apenas nos registros locais do RedGED; configure "
+                "a integracao Oracle para incluir guias esperadas do Globus."
+            )
+        ),
+        "totais": {
+            "lotes": scoped_lotes.count(),
+            "guias_registradas": scoped_guias.count(),
+            "documentos": scoped_docs.count(),
+        },
+        "documentos_por_status": list(
+            scoped_docs.values("status_processamento")
+            .annotate(total=Count("id"))
+            .order_by("status_processamento")
+        ),
+        "guias_por_status": list(
+            scoped_guias.values("status__name")
+            .annotate(total=Count("id"))
+            .order_by("status__name")
+        ),
+        "lotes": list(lots),
+    }
+    return Response(report)
+
+
+@api_view(["GET"])
+@permission_classes([GEDGroupPermission])
+def guides_csv_report(request):
+    ensure_can_guia(request.user, "ler")
+    response = HttpResponse(content_type="text/csv; charset=utf-8")
+    response["Content-Disposition"] = 'attachment; filename="redged-guias-locais.csv"'
+    response.write("\ufeff")
+    writer = csv.writer(response)
+    writer.writerow(
+        [
+            "guia",
+            "lote",
+            "status",
+            "data_guia",
+            "empresa",
+            "linha",
+            "carro",
+            "placa",
+            "matricula_motorista",
+            "nome_motorista",
+            "arquivo",
+        ]
+    )
+
+    def safe_cell(value):
+        value = str(value or "")
+        if value.lstrip().startswith(("=", "+", "-", "@", "\t", "\r")):
+            return "'%s" % value
+        return value
+
+    guides = scope_by_department(
+        LoteDeGuia.objects.select_related("lote", "status"),
+        request.user,
+        "lote__department",
+    )
+    for guide in guides.iterator():
+        writer.writerow(
+            [safe_cell(value) for value in [
+                guide.guia,
+                guide.lote.nome_do_lote if guide.lote else "",
+                guide.status.name if guide.status else "",
+                guide.data_guia or "",
+                guide.empresa,
+                guide.linha,
+                guide.carro,
+                guide.placa,
+                guide.matricula_motorista,
+                guide.nome_motorista,
+                guide.arquivo,
+            ]]
+        )
+    return response
+
+
+class StatusViewSet(OwnedModelViewSet):
+    queryset = Status.objects.all()
+    serializer_class = StatusSerializer
+    search_fields = ("name",)
+    permission_classes = [GEDAdminPermission]
+    activity_entity = "status"
+
+
+class AdminOnlyModelViewSet(viewsets.ModelViewSet):
+    permission_classes = [GEDAdminPermission]
+    activity_entity = ""
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        term = self.request.query_params.get("q", "").strip()
+        search_fields = getattr(self, "search_fields", ())
+        if term and search_fields:
+            search_query = Q()
+            for field in search_fields:
+                search_query |= Q(**{"%s__icontains" % field: term})
+            queryset = queryset.filter(search_query)
+        return queryset
+
+    def _log_activity(self, action, instance, detail=""):
+        entity = getattr(self, "activity_entity", "") or ""
+        if not entity or instance is None:
+            return
+        log_activity(
+            self.request.user,
+            action,
+            entity,
+            entity_id=getattr(instance, "pk", ""),
+            entity_label=label_for_instance(instance),
+            detail=detail,
+        )
+
+    def perform_create(self, serializer):
+        instance = serializer.save()
+        self._log_activity(ActivityLog.Action.CREATE, instance)
+
+    def perform_update(self, serializer):
+        instance = serializer.save()
+        self._log_activity(ActivityLog.Action.UPDATE, instance)
+
+    def perform_destroy(self, instance):
+        self._log_activity(ActivityLog.Action.DELETE, instance)
+        instance.delete()
+
+
+class ManagedUserViewSet(AdminOnlyModelViewSet):
+    queryset = get_user_model().objects.prefetch_related(
+        "groups", "department_memberships__department"
+    ).all()
+    serializer_class = ManagedUserSerializer
+    search_fields = ("username", "first_name", "last_name", "email")
+    activity_entity = "usuario"
+
+    def perform_update(self, serializer):
+        instance = serializer.save()
+        parts = []
+        if getattr(instance, "_audit_password_changed", False):
+            parts.append("senha alterada")
+        if getattr(instance, "_audit_groups_changed", False):
+            parts.append("grupos atualizados")
+        self._log_activity(
+            ActivityLog.Action.UPDATE,
+            instance,
+            detail=" | ".join(parts),
+        )
+
+
+class GroupViewSet(AdminOnlyModelViewSet):
+    queryset = Group.objects.prefetch_related("user_set", "module_permissions").all()
+    serializer_class = GroupSerializer
+    search_fields = ("name",)
+    activity_entity = "grupo"
+
+    def perform_update(self, serializer):
+        instance = serializer.save()
+        detail = ""
+        if "module_permissions" in getattr(self.request, "data", {}):
+            detail = "matriz de modulos atualizada"
+        self._log_activity(ActivityLog.Action.UPDATE, instance, detail=detail)
+
+    def perform_destroy(self, instance):
+        if instance.name == "Administradores":
+            raise ValidationError(
+                {"detail": "O grupo Administradores nao pode ser excluido."}
+            )
+        if instance.user_set.exists():
+            raise ValidationError(
+                {"detail": "Remova os usuarios deste grupo antes de exclui-lo."}
+            )
+        self._log_activity(ActivityLog.Action.DELETE, instance)
+        instance.delete()
+
+
+class DepartmentViewSet(viewsets.ModelViewSet):
+    """Departamentos: todos os autenticados leem os seus; so o admin altera."""
+
+    queryset = Department.objects.all()
+    serializer_class = DepartmentSerializer
+
+    def get_permissions(self):
+        if self.request.method in ("GET", "HEAD", "OPTIONS"):
+            return [IsAuthenticated()]
+        return [GEDAdminPermission()]
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        user = self.request.user
+        if not is_app_admin(user):
+            items = departments_payload(user)["departments"]
+            queryset = queryset.filter(pk__in=[item["id"] for item in items])
+        term = self.request.query_params.get("q", "").strip()
+        if term:
+            queryset = queryset.filter(nome__icontains=term)
+        return queryset
+
+    def perform_create(self, serializer):
+        department = serializer.save()
+        log_access(
+            self.request.user,
+            "departamento.criado",
+            "%s (pode_guia=%s)" % (department.nome, department.pode_guia),
+        )
+
+    def perform_update(self, serializer):
+        department = serializer.save()
+        log_access(
+            self.request.user,
+            "departamento.atualizado",
+            "%s (pode_guia=%s, ativo=%s)"
+            % (department.nome, department.pode_guia, department.ativo),
+        )
+
+    def destroy(self, request, *args, **kwargs):
+        """Apaga de verdade so se estiver vazio; senao arquiva (preserva o historico)."""
+        department = self.get_object()
+        if department.lotes.exists() or department.memberships.exists():
+            department.ativo = False
+            department.save(update_fields=["ativo", "updated_at"])
+            log_access(request.user, "departamento.arquivado", department.nome)
+            return Response(
+                {
+                    "arquivado": True,
+                    "detail": (
+                        "Departamento arquivado: possui lotes ou usuarios vinculados."
+                    ),
+                    "departamento": self.get_serializer(department).data,
+                }
+            )
+        nome = department.nome
+        department.delete()
+        log_access(request.user, "departamento.apagado", nome)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class DepartmentMembershipViewSet(viewsets.ModelViewSet):
+    """Vinculo usuario x departamento x papel (somente administrador)."""
+
+    queryset = DepartmentMembership.objects.select_related("user", "department")
+    serializer_class = DepartmentMembershipSerializer
+    permission_classes = [GEDAdminPermission]
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        for parameter, field in (("department", "department_id"), ("user", "user_id")):
+            value = self.request.query_params.get(parameter, "").strip()
+            if value:
+                if not value.isdigit():
+                    raise ValidationError({parameter: "Informe um identificador numerico."})
+                queryset = queryset.filter(**{field: int(value)})
+        return queryset
+
+    @staticmethod
+    def _describe(membership):
+        return "%s -> %s (%s)" % (
+            membership.user.username,
+            membership.department.nome,
+            membership.papel,
+        )
+
+    def perform_create(self, serializer):
+        membership = serializer.save()
+        log_access(self.request.user, "vinculo.criado", self._describe(membership))
+
+    def perform_update(self, serializer):
+        membership = serializer.save()
+        log_access(self.request.user, "vinculo.atualizado", self._describe(membership))
+
+    def perform_destroy(self, instance):
+        description = self._describe(instance)
+        instance.delete()
+        log_access(self.request.user, "vinculo.removido", description)
+
+
+class AccessLogViewSet(viewsets.ReadOnlyModelViewSet):
+    queryset = AccessLog.objects.select_related("actor")
+    serializer_class = AccessLogSerializer
+    permission_classes = [GEDAdminPermission]
+
+
+class AuditLogPagination(PageNumberPagination):
+    """Pagina timeline/erros (evita carregar milhares de linhas de uma vez)."""
+
+    page_size = 50
+    page_size_query_param = "page_size"
+    max_page_size = 200
+
+
+def _raise_date_errors(errors):
+    if not errors:
+        return
+    payload = {}
+    for field, message in errors:
+        payload.setdefault(field, []).append(message)
+    raise ValidationError(payload)
+
+
+def _filter_created_at_range(queryset, request):
+    """Aplica data_inicial/data_final (YYYY-MM-DD) em created_at.
+
+    Intervalo inclusivo no fuso America/Sao_Paulo (settings.TIME_ZONE):
+    De 00:00:00 ate Ate 23:59:59.999999 (implementado como < dia seguinte).
+    Nao usa created_at__date (MariaDB sem tabelas CONVERT_TZ zera o resultado).
+    """
+    qs, errors = filter_created_at_range(
+        queryset,
+        data_inicial=(request.query_params.get("data_inicial") or "").strip(),
+        data_final=(request.query_params.get("data_final") or "").strip(),
+        data=(request.query_params.get("data") or "").strip(),
+    )
+    _raise_date_errors(errors)
+    return qs
+
+
+class AppErrorLogViewSet(viewsets.ReadOnlyModelViewSet):
+    queryset = AppErrorLog.objects.all()
+    serializer_class = AppErrorLogSerializer
+    permission_classes = [GEDAdminPermission]
+    pagination_class = AuditLogPagination
+
+    def get_queryset(self):
+        qs = _filter_created_at_range(AppErrorLog.objects.all(), self.request)
+        level = (self.request.query_params.get("level") or "").strip()
+        source = (self.request.query_params.get("source") or "").strip()
+        q = (self.request.query_params.get("q") or "").strip()
+        username = (self.request.query_params.get("username") or "").strip()
+        if level:
+            qs = qs.filter(level=level)
+        if source:
+            qs = qs.filter(source=source)
+        if username:
+            qs = qs.filter(username__icontains=username)
+        if q:
+            qs = qs.filter(
+                Q(message__icontains=q)
+                | Q(username__icontains=q)
+                | Q(detail__icontains=q)
+                | Q(source__icontains=q)
+            )
+        return qs
+
+
+class ActivityLogViewSet(viewsets.ReadOnlyModelViewSet):
+    """Timeline de auditoria.
+
+    Contadores (summary) e lista usam os mesmos filtros.
+    Total do periodo: eventos do filtro atual; logout so entra se include_logout=1.
+    """
+
+    queryset = ActivityLog.objects.select_related("actor")
+    serializer_class = ActivityLogSerializer
+    permission_classes = [GEDAdminPermission]
+    pagination_class = AuditLogPagination
+
+    def get_queryset(self):
+        qs = _filter_created_at_range(
+            ActivityLog.objects.select_related("actor"), self.request
+        )
+        action = (self.request.query_params.get("action") or "").strip()
+        entity_type = (self.request.query_params.get("entity_type") or "").strip()
+        username = (self.request.query_params.get("username") or "").strip()
+        q = (self.request.query_params.get("q") or "").strip()
+        kind = (self.request.query_params.get("kind") or "").strip().lower()
+        include_logout = (self.request.query_params.get("include_logout") or "").strip().lower()
+        if action:
+            qs = qs.filter(action=action)
+        if entity_type:
+            qs = qs.filter(entity_type=entity_type)
+        if kind == "access":
+            qs = qs.filter(entity_type="sessao")
+        elif kind == "crud":
+            qs = qs.exclude(entity_type="sessao")
+        if username:
+            qs = qs.filter(
+                Q(actor__username__icontains=username)
+                | Q(entity_label__icontains=username)
+                | Q(entity_id__icontains=username)
+            )
+        if q:
+            qs = qs.filter(
+                Q(entity_label__icontains=q)
+                | Q(entity_type__icontains=q)
+                | Q(detail__icontains=q)
+                | Q(actor__username__icontains=q)
+                | Q(entity_id__icontains=q)
+                | Q(action__icontains=q)
+            )
+        if include_logout not in ("1", "true", "yes"):
+            qs = qs.exclude(action=ActivityLog.Action.LOGOUT)
+        return qs
+
+    @action(detail=False, methods=["get"], url_path="summary")
+    def summary(self, request):
+        """Contadores do filtro aplicado (mesmo queryset da lista).
+
+        total = soma das acoes no filtro; logout so conta se include_logout=1.
+        """
+        qs = self.get_queryset()
+        counts = qs.values("action").annotate(total=Count("id"))
+        by_action = {row["action"]: row["total"] for row in counts}
+        return Response(
+            {
+                "logins": by_action.get(ActivityLog.Action.LOGIN, 0),
+                "login_fails": by_action.get(ActivityLog.Action.LOGIN_FAIL, 0),
+                "logouts": by_action.get(ActivityLog.Action.LOGOUT, 0),
+                "creates": by_action.get(ActivityLog.Action.CREATE, 0),
+                "updates": by_action.get(ActivityLog.Action.UPDATE, 0),
+                "deletes": by_action.get(ActivityLog.Action.DELETE, 0),
+                "exports": by_action.get(ActivityLog.Action.EXPORT, 0),
+                "denies": by_action.get(ActivityLog.Action.DENY, 0),
+                "total": sum(by_action.values()),
+                "timezone": "America/Sao_Paulo",
+                "logout_in_total": (request.query_params.get("include_logout") or "").strip().lower()
+                in ("1", "true", "yes"),
+            }
+        )
+
+    @action(detail=False, methods=["get"], url_path="export")
+    def export_txt(self, request):
+        """Baixa .txt com os mesmos filtros da lista (streaming em lotes)."""
+        raw_start = (request.query_params.get("data_inicial") or "").strip()
+        raw_end = (request.query_params.get("data_final") or "").strip()
+        raw_day = (request.query_params.get("data") or "").strip()
+        if not raw_start and not raw_end and not raw_day:
+            raise ValidationError(
+                {"data": "Informe data ou data_inicial/data_final (YYYY-MM-DD)."}
+            )
+        qs = self.get_queryset().order_by("created_at", "id")
+        start_label = raw_start or raw_day or raw_end or "periodo"
+        end_label = raw_end or raw_day or raw_start or ""
+        period = start_label if start_label == end_label or not end_label else "%s_%s" % (
+            start_label,
+            end_label,
+        )
+        username = (request.query_params.get("username") or "").strip()
+
+        def line_batches(batch_size=500):
+            yielded = False
+            buffer = []
+            for row in qs.iterator(chunk_size=batch_size):
+                buffer.append(format_activity_line(row))
+                yielded = True
+                if len(buffer) >= batch_size:
+                    yield "\n".join(buffer) + "\n"
+                    buffer = []
+            if buffer:
+                yield "\n".join(buffer) + "\n"
+            if not yielded:
+                yield "# Nenhum evento em %s%s\n" % (
+                    period,
+                    (" para " + username) if username else "",
+                )
+
+        log_activity(
+            request.user,
+            ActivityLog.Action.EXPORT,
+            "auditoria",
+            entity_label=period,
+            detail="export .txt | filtros aplicados | include_logout=%s"
+            % ((request.query_params.get("include_logout") or "0")),
+        )
+
+        filename = "auditoria-%s%s.txt" % (
+            period,
+            ("-" + username) if username else "",
+        )
+        response = StreamingHttpResponse(
+            line_batches(), content_type="text/plain; charset=utf-8"
+        )
+        response["Content-Disposition"] = 'attachment; filename="%s"' % filename
+        return response
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def my_departments(request):
+    """Departamentos e papeis do usuario logado (alimenta o front)."""
+    return Response(departments_payload(request.user))
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def my_permissions(request):
+    """Matriz efetiva de modulos do usuario (unioes dos grupos)."""
+    return Response(permissions_payload(request.user))

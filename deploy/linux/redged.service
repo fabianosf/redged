@@ -1,0 +1,37 @@
+[Unit]
+Description=RedGED (Django + gunicorn)
+Documentation=file:///opt/redged/docs/IMPLANTACAO_LINUX_SERVICO.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=redged
+Group=redged
+WorkingDirectory=/opt/redged/backend
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=REDGED_MEDIA_ROOT=/var/lib/redged/media
+Environment=LD_LIBRARY_PATH=/opt/oracle/instantclient
+Environment=GUNICORN_WORKERS=2
+# PDF unico (baixar-matricula) pode demorar: 120s gerava 502 no nginx.
+Environment=GUNICORN_TIMEOUT=600
+# Ajustes locais (opcional): /etc/default/redged  ex.: GUNICORN_WORKERS=4
+EnvironmentFile=-/etc/default/redged
+ExecStartPre=/opt/redged/deploy/linux/redged-prestart.sh
+ExecStart=/opt/redged/venv/bin/gunicorn ged_project.wsgi:application \
+    --bind 127.0.0.1:8000 \
+    --workers ${GUNICORN_WORKERS} \
+    --timeout ${GUNICORN_TIMEOUT} \
+    --access-logfile /var/log/redged/access.log \
+    --error-logfile /var/log/redged/error.log
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=300
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

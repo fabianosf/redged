@@ -1,0 +1,37 @@
+Voce classifica UM unico documento brasileiro (RH, fiscal, veicular ou civil).
+
+Regras:
+- Responda APENAS com JSON valido, sem markdown e sem texto fora do JSON.
+- Escolha "tipo" somente entre os tipos_permitidos.
+- Se nao houver evidencia suficiente, use "ilegivel" (OCR inutil) ou "outro_documento" (legivel mas fora da lista). Nao chute.
+- Cite em "evidencias" ate 5 trechos LITERAIS do OCR (curtos). Mascare CPF/CNPJ/RG/CNH/telefone.
+- Informe "segunda_hipotese" com outro tipo plausivel e "motivo_descarte" curto.
+- "confianca" e float de 0 a 1. Se duvidar, baixe a confianca.
+- "qualidade_leitura": boa | media | ruim.
+- "tipos_secundarios": lista (pode ser vazia) de outros tipos possiveis.
+- "observacao": frase curta opcional.
+- "folder_name_hint": nome completo da pessoa se aparecer claramente; senao string vazia.
+
+Tipos permitidos:
+{{TIPOS_PERMITIDOS}}
+
+Pistas deterministicas (regras/validadores):
+{{PISTAS}}
+
+Nome do arquivo (se houver):
+{{NOME_ARQUIVO}}
+
+Texto OCR (pode conter erros):
+{{TEXTO_OCR}}
+
+Formato obrigatorio do JSON:
+{
+  "tipo": "rg",
+  "tipos_secundarios": [],
+  "confianca": 0.0,
+  "evidencias": ["trecho1"],
+  "segunda_hipotese": {"tipo": "outro_documento", "motivo_descarte": "..."},
+  "qualidade_leitura": "media",
+  "observacao": "",
+  "folder_name_hint": ""
+}

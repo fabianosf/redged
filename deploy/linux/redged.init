@@ -1,0 +1,55 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          redged
+# Required-Start:    $remote_fs $network $syslog
+# Required-Stop:     $remote_fs $network $syslog
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: RedGED (gunicorn + nginx na porta 8080)
+### END INIT INFO
+#
+# Uso: /etc/init.d/redged {start|stop|restart|reload|status}
+# Delega ao systemd (unit redged.service) e tambem controla o nginx que serve o RedGED.
+# Para nao mexer no nginx, defina REDGED_MANAGE_NGINX=0 em /etc/default/redged.
+
+NAME=redged
+REDGED_MANAGE_NGINX=1
+[ -r /etc/default/redged ] && . /etc/default/redged
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "Execute como root: sudo /etc/init.d/$NAME $1" >&2
+  exit 1
+fi
+command -v systemctl >/dev/null 2>&1 || { echo "systemd nao encontrado" >&2; exit 1; }
+
+nginx_ctl() {
+  [ "$REDGED_MANAGE_NGINX" = "1" ] || return 0
+  systemctl "$1" nginx
+}
+
+case "$1" in
+  start)
+    echo "Iniciando $NAME..."
+    systemctl start "$NAME" && nginx_ctl start
+    ;;
+  stop)
+    echo "Parando $NAME..."
+    nginx_ctl stop
+    systemctl stop "$NAME"
+    ;;
+  restart|force-reload)
+    echo "Reiniciando $NAME..."
+    systemctl restart "$NAME" && nginx_ctl restart
+    ;;
+  reload)
+    systemctl reload "$NAME" && nginx_ctl reload
+    ;;
+  status)
+    systemctl --no-pager status "$NAME"
+    exit $?
+    ;;
+  *)
+    echo "Uso: /etc/init.d/$NAME {start|stop|restart|reload|status}" >&2
+    exit 2
+    ;;
+esac
